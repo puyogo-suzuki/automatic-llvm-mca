@@ -133,10 +133,9 @@ TEST(CpuTraitsTest, AppleAliasesInstallLocalTables) {
         AArch64TestContext TC(mcpu);
         EXPECT_TRUE(isCoalescedROBSubtarget(*TC.STI)) << mcpu;
     }
-    // Icestorm and Firestorm differ on UDIV (W): 10 vs 11 in the local tables.
-    EXPECT_EQ(sogDesc("ice", "udiv w0, w1, w2").MaxLatency, sogDesc("icestorm", "udiv w0, w1, w2").MaxLatency);
-    EXPECT_EQ(sogDesc("fire", "udiv w0, w1, w2").MaxLatency, sogDesc("firestorm", "udiv w0, w1, w2").MaxLatency);
-    EXPECT_NE(sogDesc("ice", "udiv w0, w1, w2").MaxLatency, sogDesc("fire", "udiv w0, w1, w2").MaxLatency);
+    // The fast latency is shared. Divider occupancy distinguishes the aliases.
+    EXPECT_EQ(sogDesc("ice", "udiv w0, w1, w2").ResourceCycles["IceUnitI1"], 7u);
+    EXPECT_EQ(sogDesc("fire", "udiv w0, w1, w2").ResourceCycles["FireUnitI4"], 2u);
 }
 
 // The MLP window limits the frontend hands to the analyzer (getCpuTraits(TI.CPU).MlpWindow, with

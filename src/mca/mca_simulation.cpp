@@ -118,7 +118,6 @@ void buildRegionInstructions(
     ZeroAwareInstrBuilder &IB, const MCSubtargetInfo &STI, const MCInstrInfo &MCII,
     ArrayRef<Instr> instrs,
     function_ref<void(const Instr &, std::unique_ptr<mca::Instruction>)> Accept) {
-    const bool CoalescedROB = isCoalescedROBSubtarget(STI);
     for (const auto &I : instrs) {
         auto ExpectedInst = IB.createInstruction(I.Inst, {});
         if (!ExpectedInst) {
@@ -128,10 +127,6 @@ void buildRegionInstructions(
             continue;
         }
         std::unique_ptr<mca::Instruction> Inst = std::move(*ExpectedInst);
-        if (CoalescedROB) {
-            mca::InstrDesc &MutableDesc = const_cast<mca::InstrDesc &>(Inst->getDesc());
-            MutableDesc.NumMicroOps = 1;
-        }
         Accept(I, std::move(Inst));
     }
 }

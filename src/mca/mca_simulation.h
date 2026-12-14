@@ -34,9 +34,6 @@ McaMetrics analyzeMcaRegion(llvm::ArrayRef<Instr> instrs, const llvm::MCSubtarge
 // Builds the mca::Instruction of each of `instrs` with `IB`, in order, and hands
 // it to `Accept` together with its source instruction.  An instruction that
 // InstrBuilder rejects is recorded with noteDroppedInstruction() and skipped.
-// On the coalesced-ROB subtargets (isCoalescedROBSubtarget(), cpu/sched_model.h)
-// the instruction's NumMicroOps is set to 1 before it is handed over; this writes
-// the InstrDesc, which InstrBuilder shares between instructions.
 void buildRegionInstructions(
     ZeroAwareInstrBuilder &IB, const llvm::MCSubtargetInfo &STI, const llvm::MCInstrInfo &MCII,
     llvm::ArrayRef<Instr> instrs,

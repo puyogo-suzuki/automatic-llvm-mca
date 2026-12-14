@@ -17,10 +17,7 @@ namespace {
 // the Cortex-A76 widths (8 uops, 4 Mops, from the A76 SOG) although the
 // Neoverse N1's own SOG has not been consulted (docs/docs.md section 4.E).
 //
-// The Apple icestorm/firestorm entries have no Mop width either:
-// computeFacilePrediction() already forces NumMicroOps = 1 for the
-// coalesced-ROB CPUs (isCoalescedROBSubtarget()), so their dispatch width already
-// IS a Mop-level width and must not get a second, redundant cap.
+// Apple models use the measured uop width without a separate Mop limit.
 llvm::StringMap<CpuTraits> buildTable() {
     llvm::StringMap<CpuTraits> T;
 
@@ -68,6 +65,8 @@ llvm::StringMap<CpuTraits> buildTable() {
     // (MaxInsts reuses Firestorm's "at most 7 uops per group": ~60 groups * 7), and
     // itself warns the M1 does not use "an entirely conventional reorder buffer" so
     // the figures "may or may not be accurate".
+    Ice.ZeroLatencyMov = true;
+    Ice.Fusion = FusionTable::Apple;
     Ice.MlpWindow = {111, 30, 18, 0, 60 * 7};
     T["icestorm"] = Ice;
     CpuTraits Fire; Fire.Model = CpuModel::Firestorm;
@@ -83,6 +82,8 @@ llvm::StringMap<CpuTraits> buildTable() {
     //     "over 2200 nop").  The group-forming rules themselves are not modelled.
     // The physical register files are deliberately not used (the page marks their
     // sizes uncertain).
+    Fire.ZeroLatencyMov = true;
+    Fire.Fusion = FusionTable::Apple;
     Fire.MlpWindow = {623, 130, 60, 144, 330 * 7};
     T["firestorm"] = Fire;
 

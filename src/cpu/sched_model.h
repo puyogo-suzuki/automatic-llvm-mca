@@ -32,8 +32,7 @@ void remapSchedClassIndices(llvm::MCInstrInfo &MCII, llvm::StringRef CPUName);
 std::unique_ptr<llvm::MCSubtargetInfo> createLocalSubtargetInfo(const llvm::Target &T, const llvm::Triple &TT,
                                                                 llvm::StringRef CPUName, llvm::MCInstrInfo &MCII);
 // True when `STI` runs Apple Firestorm's or Icestorm's sched model.  Apple's cores
-// coalesce several uops into one ROB entry, so every instruction counts as a
-// single uop there (NumMicroOps is forced to 1 by the users of this).  This looks
+// coalesce several uops into one ROB entry. This looks
 // at the installed model, not at MCSubtargetInfo::getCPU(): LLVM reports
 // "apple-a14" for both Apple cores (llvmCpuName() in cpu_traits.h).
 bool isCoalescedROBSubtarget(const llvm::MCSubtargetInfo &STI);

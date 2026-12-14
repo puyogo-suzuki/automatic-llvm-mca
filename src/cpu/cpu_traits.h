@@ -28,6 +28,7 @@ enum class FusionTable {
     None,
     A78,          // A78 SOG sec. 4.14
     X1,           // X1 SOG "Instruction fusion": the A78 table minus CMP + CSEL/CSET
+    Apple,        // M1 branch fusion and Icestorm constant pairs
     A720,         // A720 SOG sec. 4.11
 };
 

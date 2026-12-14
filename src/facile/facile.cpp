@@ -164,6 +164,8 @@ double calculatePortUsageBound(const llvm::MCSubtargetInfo &STI,
     const llvm::MCSchedModel &SM = STI.getSchedModel();
     unsigned NumProcResources = SM.NumProcResourceKinds;
     std::vector<double> ProcResUsage(NumProcResources, 0.0);
+    const bool Apple = getCpuTraits(STI).Fusion == FusionTable::Apple;
+    unsigned TakenBranches = 0;
 
     for (size_t i = 0; i < SimInstrs.size(); ++i) {
         if (i < FusedMask.size() && FusedMask[i])
@@ -172,6 +174,17 @@ double calculatePortUsageBound(const llvm::MCSubtargetInfo &STI,
         const llvm::MCInst *MCI = (i < MCInsts.size()) ? MCInsts[i] : nullptr;
         const llvm::MCInstrDesc &MCID = MCII.get(Inst->getOpcode());
         
+        // Approximate steady-state direction for direct conditional branches.
+        // A backward branch normally closes the loop. Unconditional branches
+        // always redirect fetch, including indirect jumps and returns.
+        if (Apple && (MCID.isBranch() || MCID.isCall() || MCID.isReturn())) {
+            if (!MCID.isConditionalBranch()) {
+                ++TakenBranches;
+            } else if (MCI && MCI->getNumOperands()) {
+                const auto &Target = MCI->getOperand(MCI->getNumOperands() - 1);
+                if (Target.isImm() && Target.getImm() <= 0) ++TakenBranches;
+            }
+        }
         const llvm::MCSchedClassDesc *SCDesc = resolveSchedClass(STI, MCII, MCID.getSchedClass(), MCI);
         if (!SCDesc) continue;
 
@@ -186,8 +199,8 @@ double calculatePortUsageBound(const llvm::MCSubtargetInfo &STI,
         }
     }
 
-    double MaxPortBound = 0.0;
-    BottleneckPortName = "None";
+    double MaxPortBound = TakenBranches;
+    BottleneckPortName = TakenBranches ? "TakenBranch" : "None";
 
     for (unsigned r = 1; r < NumProcResources; ++r) {
         const llvm::MCProcResourceDesc *PRD = SM.getProcResource(r);
@@ -765,14 +778,6 @@ FacileResult computeFacilePrediction(const llvm::MCSubtargetInfo &STI,
     if (SimInstrs.empty()) return Res;
 
     Res.TotalInstructions = SimInstrs.size();
-
-    // For Coalesced ROB CPUs (Apple Firestorm / Icestorm), normalize NumMicroOps to 1 (MOP-based)
-    if (isCoalescedROBSubtarget(STI)) {
-        for (const auto &Inst : SimInstrs) {
-            llvm::mca::InstrDesc &MutableDesc = const_cast<llvm::mca::InstrDesc &>(Inst->getDesc());
-            MutableDesc.NumMicroOps = 1;
-        }
-    }
 
     std::vector<bool> FusedMask = computeFusedMask(STI, MCII, SimInstrs, MCInsts);
 

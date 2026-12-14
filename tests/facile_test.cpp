@@ -302,29 +302,16 @@ TEST(FacileTest, FacileReasonValues) {
 }
 
 
-TEST(FacileTest, FirestormCoalescedMOP) {
-    AArch64TestContext TC("firestorm");
-    std::string code = "ldp x0, x1, [x2]\nldp x3, x4, [x5]\n";
-    auto Res = runFacileAArch64(TC, code);
-
-    EXPECT_EQ(Res.TotalInstructions, 2u);
-    // On Firestorm (Coalesced ROB / 8-MOP width), 2 MOPs = 2 micro-ops normalized
-    EXPECT_EQ(Res.TotalMicroOps, 2u);
-    EXPECT_DOUBLE_EQ(Res.IssueBound, 2.0 / 8.0);
+TEST(FacileTest, ApplePairLoadsUseTwoUopsAndOneMemoryIssue) {
+    for (const char *Cpu : {"firestorm", "icestorm"}) {
+        AArch64TestContext TC(Cpu);
+        auto Res = runFacileAArch64(TC, "ldp x0, x1, [x2]\nldp x3, x4, [x5]\n");
+        EXPECT_EQ(Res.TotalInstructions, 2u);
+        EXPECT_EQ(Res.TotalMicroOps, 4u);
+        EXPECT_DOUBLE_EQ(Res.IssueBound, 4.0 / TC.STI->getSchedModel().IssueWidth);
+        EXPECT_DOUBLE_EQ(Res.PortBound, std::string(Cpu) == "firestorm" ? 2.0 / 3 : 1.0);
+    }
 }
-
-
-TEST(FacileTest, IcestormCoalescedMOP) {
-    AArch64TestContext TC("icestorm");
-    std::string code = "ldp x0, x1, [x2]\nldp x3, x4, [x5]\n";
-    auto Res = runFacileAArch64(TC, code);
-
-    EXPECT_EQ(Res.TotalInstructions, 2u);
-    // On Icestorm (Coalesced ROB / 4-MOP width), 2 MOPs = 2 micro-ops normalized
-    EXPECT_EQ(Res.TotalMicroOps, 2u);
-    EXPECT_DOUBLE_EQ(Res.IssueBound, 2.0 / 4.0);
-}
-
 
 // ============================================================================
 // Cortex-A720 instruction fusion (A720 SOG 109720 Issue 7.0 sec. 4.11)
@@ -1003,3 +990,80 @@ TEST(FacileTest, MulBeforeMaddKeepsTheAccumulatorDependence) {
     }
 }
 
+
+TEST(FacileTest, AppleIntegerVariants) {
+    for (const char *Cpu : {"firestorm", "icestorm"}) {
+        SCOPED_TRACE(Cpu);
+        const std::string I = std::string(Cpu) == "firestorm" ? "FireUnitI" : "IceUnitI";
+        for (const char *Op : {"add", "sub", "and", "orr", "eor", "subs", "ands"}) {
+            std::string Plain = std::string(Op) + " x0, x0, x1";
+            EXPECT_EQ(sogDesc(Cpu, Plain).MaxLatency, 1u) << Op;
+            auto Shift = sogDesc(Cpu, Plain + ", lsl #3");
+            EXPECT_EQ(Shift.MaxLatency, 2u) << Op;
+            EXPECT_EQ(Shift.ResourceCycles[I], 2u) << Op;
+            EXPECT_EQ(Shift.NumMicroOps, 1u) << Op;
+        }
+        EXPECT_NEAR(sogFacile(Cpu, "add x0, x0, x1\nadd x0, x0, x1, lsl #2").PrecedenceBound, 3, 0.01);
+        EXPECT_NEAR(sogFacile(Cpu, "mov x0, x1\nadd x1, x0, #1").PrecedenceBound, 1, 0.01);
+        EXPECT_EQ(sogDesc(Cpu, "mov w0, w1").MaxLatency, 1u);
+        EXPECT_EQ(sogDesc(Cpu, "mov x0, xzr").MaxLatency, 1u);
+        EXPECT_EQ(sogDesc(Cpu, "orr x0, xzr, x1, lsl #2").MaxLatency, 2u);
+    }
+}
+
+TEST(FacileTest, AppleOperandForwarding) {
+    for (const char *Cpu : {"firestorm", "icestorm"}) {
+        SCOPED_TRACE(Cpu);
+        auto Lat = [&](const char *Body) { return sogFacile(Cpu, Body).PrecedenceBound; };
+        EXPECT_NEAR(Lat("ldr x0, [x0]"), 3, 0.01);
+        EXPECT_NEAR(Lat("ldr x0, [x0, #8]\nldr x0, [x0]"), 6, 0.01);
+        EXPECT_NEAR(Lat("ldr x0, [x1, x0]"), 4, 0.01);
+        EXPECT_NEAR(Lat("ldr x0, [x0, x1]"), 3, 0.01);
+        EXPECT_NEAR(Lat("ldr x0, [x1]\nadd x1, x0, #1"), 5, 0.01);
+        EXPECT_NEAR(Lat("ldp x0, x1, [x0]"), 3, 0.01);
+        EXPECT_NEAR(Lat("ldp x0, x1, [x1]"), 4, 0.01);
+        EXPECT_NEAR(Lat("madd x0, x1, x2, x0"), 1, 0.01);
+        EXPECT_NEAR(Lat("madd x0, x0, x1, x2"), 3, 0.01);
+    }
+}
+
+TEST(FacileTest, AppleSharedResources) {
+    auto Port = [](const char *Cpu, const char *Body) { return sogFacile(Cpu, Body).PortBound; };
+    EXPECT_NEAR(Port("firestorm", "ldr x0,[x2]\nldr x1,[x2]\nldr x3,[x2]\nstr x4,[x2]\nstr x5,[x2]"), 1.25, 0.01);
+    EXPECT_NEAR(Port("firestorm", "add x0,x1,x2\nadd x0,x1,x2\nadd x0,x1,x2\n"
+                                "add x0,x1,x2\nadd x0,x1,x2\nmul x0,x1,x2\nmul x0,x1,x2"), 7.0 / 6, 0.01);
+    EXPECT_NEAR(Port("firestorm", "madd x0,x1,x2,x3"), 1, 0.01);
+    EXPECT_NEAR(Port("firestorm", "mul x0,x1,x2"), 0.5, 0.01);
+    EXPECT_NEAR(Port("icestorm", "mul x0,x1,x2"), 1, 0.01);
+    for (const char *Cpu : {"firestorm", "icestorm"}) {
+        SCOPED_TRACE(Cpu);
+        bool Ice = std::string(Cpu) == "icestorm";
+        EXPECT_NEAR(Port(Cpu, "stp q0,q1,[x2]"), Ice ? 2 : 1, 0.01);
+        EXPECT_NEAR(Port(Cpu, "ldp q0,q1,[x2]"), Ice ? 1 : 2.0 / 3, 0.01);
+        EXPECT_EQ(sogDesc(Cpu, "stp q0,q1,[x2],#32").NumMicroOps, 2u);
+        EXPECT_NEAR(Port(Cpu, "fsqrt d0,d1"), 2, 0.01);
+        EXPECT_NEAR(Port(Cpu, "fsqrt v0.2d,v1.2d"), Ice ? 4 : 2, 0.01);
+        EXPECT_NEAR(Port(Cpu, "fdiv v0.2d,v1.2d,v2.2d"), Ice ? 2 : 1, 0.01);
+        for (const char *Div : {"udiv x0,x0,x2", "udiv w0,w0,w2", "sdiv x0,x0,x2", "sdiv w0,w0,w2"}) {
+            auto Res = sogFacile(Cpu, Div);
+            EXPECT_NEAR(Res.PrecedenceBound, 7, 0.01) << Div;
+            EXPECT_NEAR(Res.PortBound, Ice ? 7 : 2, 0.01) << Div;
+        }
+    }
+}
+
+TEST(FacileTest, AppleFusionConditions) {
+    for (const char *Cpu : {"firestorm", "icestorm"}) {
+        SCOPED_TRACE(Cpu);
+        auto Uops = [&](const char *Body) { return sogFacile(Cpu, Body).TotalMicroOps; };
+        EXPECT_EQ(Uops("cmp x1, x2\nb.eq #4"), 1u);
+        EXPECT_DOUBLE_EQ(sogFacile(Cpu, "cmp x1, x2\nb.eq #-4").PortBound, 1);
+        EXPECT_DOUBLE_EQ(sogFacile(Cpu, "cmp x1, x2\nb.eq #4").PortBound, 0.5);
+        EXPECT_EQ(Uops("cmp x1, x2, lsl #1\nb.eq #4"), 2u);
+        EXPECT_EQ(Uops("subs x0, x0, #1\nb.ne #4"), 1u);
+        EXPECT_EQ(Uops("add x0, x1, x2\ncbnz x0, #4"), 1u);
+        EXPECT_EQ(Uops("add x0, x1, x2\ncbnz x1, #4"), 2u);
+        EXPECT_EQ(Uops("movz x1, #2\nmovk x1, #3, lsl #16"), std::string(Cpu) == "icestorm" ? 1u : 2u);
+        EXPECT_EQ(Uops("movz x1, #2\nmovk x2, #3, lsl #16"), 2u);
+    }
+}

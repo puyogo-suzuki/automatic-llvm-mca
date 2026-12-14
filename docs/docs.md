@@ -165,7 +165,7 @@ with note 3: "FP multiply-accumulate pipelines support late-forwarding of accumu
 
 AArch64SchedNeoverseN1.td (cortex-a76) has the same rows, and its `N1Rd_FMA` also advances from `N1Wr_FMul` (`SchedReadAdvance<2, [WriteFMul, N1Wr_FMul, N1Wr_FMA]>`).  So an FMADD -> FMADD accumulator recurrence - the shape of FP reductions, dot products and stencil accumulations - closes in 2 cycles, not 4.  The per-core forwarding rules are in the per-core documents.
 
-Apple's two models use (c) for the forwarding paths Dougall Johnson documents for them ("MADD's output can be passed to its third operand (the addend) with 1c latency, but if it's chained with other instructions it has 3c latency", "Loads may be passed to the base address of other loads with 3c latency ... but chaining with ALU operations gives a latency of 4c"), which are per-operand facts that no WriteRes latency can express: `AArch64SchedFirestorm.td` and `AArch64SchedIcestorm.td` both declare `ReadAdvance<ReadIMA, 2, [WriteIM32, WriteIM64]>` and `ReadAdvance<ReadAdrBase, 1, [WriteLD, WriteLDIdx, WriteLDHi]>`.
+On Firestorm and Icestorm, multiply results reach the MADD addend in one cycle and other consumers in three. A GPR load feeds a dependent load base in three cycles and an ALU in four. The Apple tables bind a dedicated read to the base operand because LLVM's LoadUI has no explicit scheduling read. A separate four-cycle write for the high half of LDP excludes that result from the bypass. See the [Firestorm](https://dougallj.github.io/applecpu/firestorm.html) and [Icestorm](https://dougallj.github.io/applecpu/icestorm.html) latency notes.
 
 The latency is floored at 1 cycle, as in getInstLatency(): a dependent operation never issues in the same cycle as its producer in this model.  The only exception is the zero-latency MOVs of 4.B.
 
@@ -188,7 +188,7 @@ The scheduling model carries this.  AArch64SchedNeoverseN2.td (the model install
 
 and AArch64SchedPredNeoverse.td's NeoverseZeroMove enumerates precisely sec. 4.15's list (MOVZ[WX]i with both immediates zero, i.e. MOV Wd/Xd,#0; ORR[WX]rs with Rn == ZR and shift 0, which is how MOV Wd,WZR / MOV Xd,XZR / MOV Wd,Wn / MOV Xd,Xn all encode). SchedWriteRes<[]> is also exactly the SOG's "do not utilize the scheduling and execution resources" - no ProcResource is listed - and calculatePortUsageBound() sees no resource for it, because resolveSchedClass() resolves the variant.  For the dependence latency, getEdgeLatency() returns 0 for a Latency==0 write on the gated targets instead of applying the 1-cycle floor of 4.A.
 
-The floor is right for every other write (a dependent operation cannot issue in the same cycle as a producer that really has to compute something), but a zero-latency MOV is not computed at all: there is no producer to wait for.  Charging it a cycle would inflate every dependence chain that passes through a register copy. WHY THIS IS GATED ON THE TARGET AND NOT JUST ON "Latency == 0". A zero-latency write means "renamed away" only in some models; in the stock N1 and V1 models and in the Apple models a blanket rule would be wrong:
+The floor is right for every other write (a dependent operation cannot issue in the same cycle as a producer that really has to compute something), but a zero-latency MOV is not computed at all: there is no producer to wait for.  Charging it a cycle would inflate every dependence chain that passes through a register copy. WHY THIS IS GATED ON THE TARGET AND NOT JUST ON "Latency == 0". A zero-latency write means "renamed away" only in some models; in the stock N1 and V1 models a blanket rule would be wrong:
 
 ```text
       * N2 (cortex-a78): N2Write_0c is reached only through the
@@ -206,11 +206,11 @@ The floor is right for every other write (a dependent operation cannot issue in 
         uops; a76-sog.md), so it has no Latency==0 write.  The gate is
         off for the A76: its SOG documents no zero-latency-MOV section
         (a76-sog.md C-4).
-      * Firestorm / Icestorm: WriteZeroFire/WriteZeroIce covers MOVZ,
-        MOVN, *MOVK*, FMOVDr, FMOVSr and NOP.  MOVK is a read-modify-
-        write of its own destination (it merges a 16-bit field into the
-        existing value) and so genuinely carries a dependence; these
-        models are left alone here.
+      * Firestorm and Icestorm allow zero-cycle forwarding for renamed
+        64-bit GPR copies (ORR with XZR, an unshifted nonzero register
+        source and a 64-bit destination). The model assumes successful
+        elimination. MOVZ and MOVN use no ports. Standalone MOVK costs
+        one cycle. Icestorm also eliminates ADR and ADRP.
       * A720 (cortex-a720/-a720ae): see the A720 paragraph below.  Its
         only Latency==0 write is A720Write_0c, which - like N2's - exists
         solely as the zero-move arm of a SchedWriteVariant.
@@ -253,13 +253,17 @@ THE MODEL DATA. AArch64SchedA720.td carries sec. 4.12 directly (see the commenta
 
 A720ZeroMove is deliberately NOT stock LLVM's NeoverseZeroMove: that predicate is Neoverse N2/V1's and is too narrow for A720 in two ways (it requires MOVZ imm == 0, where sec. 4.12 documents imm[3:0], i.e. 0..15; and it has no FMOV Sd,Sn / FMOV Dd,Dn arm at all) and too wide in one (its SVE ORR_ZZZ arm is unreachable under A720's UnsupportedFeatures = SVEUnsupported.F).  AArch64SchedPredNeoverse.td is left untouched so the eight Neoverse models sharing it do not move.
 
-The condition this gate depends on therefore holds for A720 the same way it holds for N2: A720Write_0c is referenced ONLY as the A720ZeroMove arm of those three variants and nowhere else in the file, so within CortexA720Model "Latency == 0" is equivalent to "this is a sec. 4.12 zero-latency form".  None of the newly bound writes is an accounting marker of the N1Write_0c_0Z kind (that one is the second destination of a load pair, where the value genuinely is not available early), and none is a read-modify-write of the Firestorm/Icestorm MOVK kind: every opcode listed above fully overwrites its destination from a source that the rename stage can point at (or from a constant it can fabricate). MOVK is specifically NOT bound, and neither is FMOVHr (FMOV Hd,Hn), which sec. 4.12 does not list.
+The condition this gate depends on therefore holds for A720 the same way it holds for N2: A720Write_0c is referenced ONLY as the A720ZeroMove arm of those three variants and nowhere else in the file, so within CortexA720Model "Latency == 0" is equivalent to "this is a sec. 4.12 zero-latency form".  None of the newly bound writes is an accounting marker of the N1Write_0c_0Z kind (that one is the second destination of a load pair, where the value genuinely is not available early), and none is a read-modify-write like MOVK: every opcode listed above fully overwrites its destination from a source that the rename stage can point at (or from a constant it can fabricate). MOVK is specifically NOT bound, and neither is FMOVHr (FMOV Hd,Hn), which sec. 4.12 does not list.
 
 NOT VALIDATED AGAINST HARDWARE.  This change rests entirely on SOG sec. 4.12 being transcribed correctly, which is what the unit tests in tests/facile_test.cpp assert: that the documented forms carry 0 and the deliberately excluded neighbours (non-ZR ORR, shifted ORR, MOVZ with imm > 15) still carry their normal latency.  Accuracy is NOT claimed.
 
 ### C. Macro-op fusion tables (`computeFusedMask`)
 
-Each core has its **own** table (`CpuTraits::Fusion`); there is deliberately no shared "Arm fusion" path. The second instruction of a fused pair consumes no issue slot and no execution-port resource (for "NOP + Any" it is the first).
+The CPU's fusion table selects which instruction in each adjacent pair consumes the issue slot and execution resources. Both instructions remain in the dependency graph.
+
+#### Apple M1
+
+For ADDS, SUBS or ANDS followed by B.cond, Facile charges the branch. It does the same for supported ALU operations followed by CBZ or CBNZ testing the destination. Shifted register forms and extends are excluded. The model assumes eligible pairs fuse and ignores register-read limits across groups. It estimates one taken branch per cycle, treating backward conditional branches as taken and forward ones as untaken. Icestorm also eliminates a MOVK immediately following MOVZ to the same register and width.
 
 #### Cortex-A78 (SOG sec. 4.14)
 
@@ -352,7 +356,7 @@ The A78 borrows LLVM's `NeoverseN2Model`. The local copy `ModifiedTarget/AArch64
 
 Two independent front-end bounds. The Software Optimization Guides of the Cortex-A76, A78, A720 and X1 each state a pair of numbers of the form "the dispatch stage can process up to N Mops per cycle and dispatch up to M uops per cycle" (e.g. A76 SOG sec. 4.1 p.41: N = 4, M = 8). Facile counts one Mop (macro-operation) per non-fused instruction (the SOGs: instructions are decoded into Mops, and a Mop can be split into two uops further down the pipeline, e.g. A76 SOG sec. 2.1, A78 SOG sec. 2.1). The issue bound is therefore the larger of (uops of the region) / M and (non-fused instructions of the region) / N. M is the uop dispatch width (`PO.DispatchWidth`, set from `UopDispatchWidth`); N is `MopDispatchWidth`. With M = 2N on all four cores, the Mop bound is the tighter one whenever a region averages fewer than two uops per instruction. `MopDispatchWidth` = 0 skips the Mop bound.
 
-The numbers per core are in `cpu_traits.cpp`: uop dispatch width A76 8, A78 12, A720 10, X1 16; Mops per cycle A76 4, A78 6, A720 5, X1 8. The decode width (A78 4, X1 5) is deliberately not modelled: the tool bounds hot-loop front-end throughput by the rename/dispatch width. Cores that only share a uop width with a modelled core (`cortex-a710`, `cortex-a715`, `neoverse-n2`; `neoverse-v1`) keep no Mop cap because their own SOGs have not been consulted. `neoverse-n1` is the exception: it has the Cortex-A76 entry's widths (8 uops, 4 Mops, from the A76 SOG), although the Neoverse N1's own SOG has not been consulted either. The Apple cores have no Mop cap because `computeFacilePrediction()` already forces `NumMicroOps = 1` for coalesced-ROB CPUs, so their dispatch width is already a Mop-level width.
+The numbers per core are in `cpu_traits.cpp`: uop dispatch width A76 8, A78 12, A720 10, X1 16; Mops per cycle A76 4, A78 6, A720 5, X1 8. The decode width (A78 4, X1 5) is deliberately not modelled: the tool bounds hot-loop front-end throughput by the rename/dispatch width. Cores that only share a uop width with a modelled core (`cortex-a710`, `cortex-a715`, `neoverse-n2`; `neoverse-v1`) keep no Mop cap because their own SOGs have not been consulted. `neoverse-n1` is the exception: it has the Cortex-A76 entry's widths (8 uops, 4 Mops, from the A76 SOG), although the Neoverse N1's own SOG has not been consulted either. Apple uses the scheduling model's uop count with a width of eight on Firestorm and four on Icestorm. Coalescing at retirement affects the window estimate independently. A GPR LDP counts as two uops and one memory issue. A shifted ADD counts as one uop and two integer issues.
 
 ### F. Stores with a writeback base update (`buildDependencyGraph`)
 
@@ -395,7 +399,7 @@ The SOGs give FP divide and square root a latency and a throughput that depend o
 
 * **A76 (N1), A78 (N2), X1 (V1)**: the BEST of each range. Latency: the shortest (7 for the scalar and 2S/4S/2D ASIMD forms; Q-form F16 FDIV 10 and FSQRT 11, where the SOG ranges "10 to 13" and "11 to 13" start). Occupancy: the unit is busy for ceil(1 / best throughput) cycles. For the X1, whose SOG throughput is for the V0/V2 pair, the occupancy of one unit is ceil(2 / best throughput), so the instruction time is the same as on the A76 up to the pair. Examples (A76/A78): scalar H and S 4/7 -> 2, scalar D 2/7 -> 4; ASIMD D-form F32 2/7 -> 4, Q-form F32 and F64 1/7 -> 7, Q-form F16 1/10 (FDIV) and 1/11 (FSQRT) -> 10 and 11. The uOP counts of the A78 writes are those of the N2 writes they replace. On the A76, the A78 and the X1 the occupancy is held on an FP divide unit of its own (`N1UnitFDiv`, `A78UnitFDiv`; `X1UnitFDiv` with two units, one in V0 and one in V2), the pipeline only one cycle ([a76-sog.md](a76-sog.md) D-3, [a78-sog.md](a78-sog.md) D-3, [x1-sog.md](x1-sog.md) D-3).
 * **A720**: one latency per form, as in the SOG: scalar H 5, S 7, D 12 and ASIMD D-form F16 8, D-form F32 8, Q-form F16 12, Q-form F32 10, Q-form F64 13, for FDIV and FSQRT alike. The scalar throughput is 1 ("fully pipelined"), so the unit is busy one cycle. The ASIMD table's throughput column (1/4, 1/2, 1/8 -> occupancy 4, 2, 8) contradicts the note under it ("fully pipelined"); the table is used as printed ([a720-sog.md](a720-sog.md) C-15, C-20, I-2).
-* **Apple (firestorm, icestorm)**: one latency per form from Dougall Johnson's tables (scalar H/S/D and vector 4H/8H/2S/4S/2D). Port and occupancy are those of the Apple models (there is no SOG for Apple cores).
+* **Apple (firestorm, icestorm)** uses per-form FP latency and special-pipe occupancy from the [Firestorm SIMD](https://dougallj.github.io/applecpu/firestorm-simd.html) and [Icestorm SIMD](https://dougallj.github.io/applecpu/icestorm-simd.html) tables. Each operation also consumes one shared FP issue. Integer division uses the fastest measured operand class from the [Firestorm integer](https://dougallj.github.io/applecpu/firestorm-int.html) and [Icestorm integer](https://dougallj.github.io/applecpu/icestorm-int.html) tables because operand values are unknown. Both W and X forms of SDIV and UDIV have seven cycles of latency. Divider occupancy is two cycles on Firestorm and seven on Icestorm. This can underestimate costs for slower inputs.
 
 ### J. Loop-carried edges only for loops (`computeFacilePrediction`, `LoopCarried`)
 

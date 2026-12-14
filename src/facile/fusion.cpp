@@ -332,6 +332,42 @@ std::vector<bool> computeA720FusedMask(const llvm::MCInstrInfo &MCII,
     return Fused;
 }
 
+// Dougall Johnson, Firestorm / Icestorm overview. Keep the branch's
+// resource usage for a fused pair. The dependency graph retains both nodes.
+std::vector<bool> computeAppleFusedMask(const llvm::MCInstrInfo &MCII,
+                                       llvm::ArrayRef<const llvm::MCInst *> Insts,
+                                       size_t Count, bool Ice) {
+    std::vector<bool> Mask(Count, false);
+    for (size_t i = 1; i < Count && i < Insts.size(); ++i) {
+        const auto *A = Insts[i - 1];
+        const auto *B = Insts[i];
+        if (!A || !B || !A->getNumOperands() || !B->getNumOperands()) continue;
+        llvm::StringRef P = MCII.getName(A->getOpcode());
+        llvm::StringRef C = MCII.getName(B->getOpcode());
+        bool SameReg = A->getOperand(0).isReg() && B->getOperand(0).isReg() &&
+                       A->getOperand(0).getReg() == B->getOperand(0).getReg() && !writesZeroReg(A);
+        if (Ice && SameReg && ((P == "MOVZXi" && C == "MOVKXi") ||
+                               (P == "MOVZWi" && C == "MOVKWi"))) {
+            Mask[i] = true;
+            ++i;
+            continue;
+        }
+        if (P.size() < 4 || (!P.ends_with("rs") && !P.ends_with("ri"))) continue;
+        if (P.ends_with("rs") && (A->getNumOperands() < 4 || !A->getOperand(3).isImm() ||
+                                  A->getOperand(3).getImm() != 0)) continue;
+        llvm::StringRef Op = P.drop_back(3); // strip width and operand form
+        bool Flags = Op == "ADDS" || Op == "SUBS" || Op == "ANDS";
+        bool Alu = Flags || Op == "ADD" || Op == "SUB" || Op == "AND" || Op == "ORR" ||
+                   Op == "EOR" || Op == "BIC" || Op == "ORN" || Op == "EON";
+        if ((Flags && C == "Bcc") ||
+            (Alu && SameReg && (C.starts_with("CBZ") || C.starts_with("CBNZ")))) {
+            Mask[i - 1] = true;
+            ++i;
+        }
+    }
+    return Mask;
+}
+
 } // namespace
 
 // Per-target dispatch.  Each core gets its OWN SOG's table; there is
@@ -347,6 +383,9 @@ std::vector<bool> computeFusedMask(const llvm::MCSubtargetInfo &STI,
     case FusionTable::A78:  return computeA78FusedMask(MCII, SimInstrs, MCInsts, /*HasSelectFusion=*/true);
     case FusionTable::X1:   return computeA78FusedMask(MCII, SimInstrs, MCInsts, /*HasSelectFusion=*/false);
     case FusionTable::A720: return computeA720FusedMask(MCII, SimInstrs, MCInsts);
+    case FusionTable::Apple:
+        return computeAppleFusedMask(MCII, MCInsts, SimInstrs.size(),
+                                     getCpuTraits(STI).Model == CpuModel::Icestorm);
     case FusionTable::None: break;
     }
     return std::vector<bool>(SimInstrs.size(), false);
