@@ -95,6 +95,28 @@ int count_loads_no_dependency(const std::vector<MLPInstInfo> &inst_infos, int i,
     return count;
 }
 
+enum class PlainModeAlwaysHit {
+    Miss,        // not an always-hit: counts as a potential-miss / MLP load
+    StackAccess, // unconditional stack/frame-pointer always-hit
+    LineReuse,   // same-cache-line repeat access (only when enabled by caller)
+};
+
+static PlainModeAlwaysHit classifyPlainModeAlwaysHit(const MLPInstInfo &inst_info,
+                                                     unsigned base_reg,
+                                                     const SeenBaseRegs &seen_base_regs,
+                                                     bool lineReuseExclusionEnabled) {
+    if (!opts::NoStackExclusion && inst_info.mem_info.is_stack_access()) {
+        return PlainModeAlwaysHit::StackAccess;
+    }
+    if (lineReuseExclusionEnabled && base_reg != 0 && inst_info.mem_info.is_constant_offset()) {
+        int64_t cache_line = inst_info.mem_info.offset / 64;
+        if (seen_base_regs.test(base_reg, cache_line)) {
+            return PlainModeAlwaysHit::LineReuse;
+        }
+    }
+    return PlainModeAlwaysHit::Miss;
+}
+
 int count_loads_ooo(const std::vector<MLPInstInfo> &inst_infos, int i, int n,
                     const WindowSpec &win, RegSet &load_dep_regs, float &ratio, bool mlpWindowLoop,
                     const llvm::MCRegisterInfo &MRI, const std::vector<unsigned> &return_regs) {
@@ -102,12 +124,12 @@ int count_loads_ooo(const std::vector<MLPInstInfo> &inst_infos, int i, int n,
     SeenBaseRegs seen_base_regs;
 
     // Helper: update seen_base_regs and load_dep_regs after processing instruction j.
-    auto update_registers = [&](int j, bool is_valid_load, unsigned base_reg, bool is_dep) {
+    auto update_registers = [&](int j, bool potential_miss, unsigned base_reg, bool is_dep) {
         updateSeenBaseRegs(inst_infos[j], seen_base_regs, MRI);
         for (unsigned reg : inst_infos[j].io_regs.outputs) {
             if (is_dep)
                 set_reg(load_dep_regs, reg, MRI);
-            else if (is_valid_load) {
+            else if (potential_miss) {
                 if (reg == base_reg && inst_infos[j].mem_info.is_writeback())
                     reset_reg(load_dep_regs, reg, MRI);
                 else
@@ -141,29 +163,18 @@ int count_loads_ooo(const std::vector<MLPInstInfo> &inst_infos, int i, int n,
         bool is_dep = has_intersection(inst_infos[j].io_regs.inputs, load_dep_regs);
         bool is_load = inst_infos[j].is_load() && inst_infos[j].mem_info.valid();
         unsigned base_reg = is_load ? inst_infos[j].mem_info.base_reg : 0;
-        
-
-
-        bool is_hit = false;
-        if (is_load && !opts::DisableAlwaysHitLoadsHeuristic) {
-            if (base_reg != 0 && inst_infos[j].mem_info.is_constant_offset()) {
-                int64_t cache_line = inst_infos[j].mem_info.offset / 64;
-                is_hit = seen_base_regs.test(base_reg, cache_line);
-            }
+        bool potential_miss = is_load &&
+            classifyPlainModeAlwaysHit(inst_infos[j], base_reg, seen_base_regs,
+                                       !opts::DisableAlwaysHitLoadsHeuristic) == PlainModeAlwaysHit::Miss;
+        if (potential_miss) {
+            if (is_dep)
+                ++count_dep;
+            else
+                ++count_indep;
         }
-
-        if (is_load) {
-            if (is_hit) {
-                // Cache hit on a base register already seen in this window: skip.
-            } else {
-                if (is_dep) {
-                    ++count_dep;
-                } else {
-                    ++count_indep;
-                }
-            }
-        }
-        update_registers(j, is_load, base_reg, is_dep);
+        // Hits still occupy window resources and propagate input dependencies,
+        // but their results do not start a new miss dependency.
+        update_registers(j, potential_miss, base_reg, is_dep);
     }
     int total = count_indep + count_dep;
     ratio = (total == 0) ? -1.0f : static_cast<float>(count_indep) / total;
@@ -316,28 +327,6 @@ void assign_mlp_score(std::vector<float> &mlp_vals, const std::vector<MLPInstInf
 // -disable-always-hit-loads-heuristic (see each call site below for how that
 // flag is threaded through). classifyPlainModeAlwaysHit() centralizes that
 // shared decision so it isn't duplicated between the two functions.
-enum class PlainModeAlwaysHit {
-    Miss,        // not an always-hit: counts as a potential-miss / MLP load
-    StackAccess, // unconditional stack/frame-pointer always-hit
-    LineReuse,   // same-cache-line repeat access (only when enabled by caller)
-};
-
-static PlainModeAlwaysHit classifyPlainModeAlwaysHit(const MLPInstInfo &inst_info,
-                                                     unsigned base_reg,
-                                                     const SeenBaseRegs &seen_base_regs,
-                                                     bool lineReuseExclusionEnabled) {
-    if (!opts::NoStackExclusion && inst_info.mem_info.is_stack_access()) {
-        return PlainModeAlwaysHit::StackAccess;
-    }
-    if (lineReuseExclusionEnabled && base_reg != 0 && inst_info.mem_info.is_constant_offset()) {
-        int64_t cache_line = inst_info.mem_info.offset / 64;
-        if (seen_base_regs.test(base_reg, cache_line)) {
-            return PlainModeAlwaysHit::LineReuse;
-        }
-    }
-    return PlainModeAlwaysHit::Miss;
-}
-
 float MLPAnalyzer::compute_mlp(llvm::ArrayRef<Instr> instrs, int width,
                               DependencyKind DepKind, 
                               MLPWindowAssignmentKind AssignKind, 
@@ -360,24 +349,13 @@ float MLPAnalyzer::compute_mlp(llvm::ArrayRef<Instr> instrs, int width,
     SeenBaseRegs global_seen_base_regs;
 
     for (int i = 0; i < n; ++i) {
-        bool is_hit = false;
         if (inst_infos[i].is_load()) {
-            // Plain mode: see classifyPlainModeAlwaysHit's doc comment above
-            // compute_mlp for the full rationale.
             unsigned base_reg = inst_infos[i].mem_info.valid() ? inst_infos[i].mem_info.base_reg : 0;
             bool lineReuseExclusionEnabled = !opts::DisableAlwaysHitLoadsHeuristic &&
                                              (DepKind == DependencyKind::OOO || opts::LineReuseInOrder);
             PlainModeAlwaysHit hit = classifyPlainModeAlwaysHit(
                 inst_infos[i], base_reg, global_seen_base_regs, lineReuseExclusionEnabled);
-            if (hit == PlainModeAlwaysHit::StackAccess) {
-                // Skip this load entirely: it is not added to load_indices, and
-                // (via this `continue`) it is also never recorded into
-                // global_seen_base_regs below, unlike countPotentialMissLoads'
-                // plain mode which still records stack-access loads.
-                continue;
-            }
-            is_hit = (hit != PlainModeAlwaysHit::Miss);
-            if (!is_hit) {
+            if (hit == PlainModeAlwaysHit::Miss) {
                 load_indices.push_back(i);
             }
         }
@@ -515,12 +493,6 @@ size_t MLPAnalyzer::countPotentialMissLoads(llvm::ArrayRef<Instr> instrs,
                            (seen_store_addrs.test(base_reg, inst_infos[j].mem_info.offset) ||
                             (opts::StackLoopResident && mlpWindowLoop))));
             } else if (is_load && !opts::StackOnlyMissLoadCount) {
-                // Plain/default mode: see classifyPlainModeAlwaysHit's doc comment
-                // above compute_mlp for the full rationale. This mirrors compute_mlp's
-                // own plain-mode branch, except a stack-access always-hit here still
-                // falls through to record the load into seen_base_regs below (via the
-                // unconditional updateSeenBaseRegs call further down), whereas
-                // compute_mlp skips that recording for stack accesses via `continue`.
                 bool lineReuseExclusionEnabled = !opts::DisableAlwaysHitLoadsHeuristic;
                 is_hit = classifyPlainModeAlwaysHit(inst_infos[j], base_reg, seen_base_regs,
                                                      lineReuseExclusionEnabled) != PlainModeAlwaysHit::Miss;

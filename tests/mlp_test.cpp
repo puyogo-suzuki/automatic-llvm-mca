@@ -818,3 +818,48 @@ TEST(MLPTest, AArch64WindowResourcesZeroMeansUnlimited) {
                                *TC.STI, *TC.MCII, *TC.MRI, ratio, false);
     EXPECT_NEAR(val, 1.0, 0.01);
 }
+
+TEST(MLPTest, OOOStackHitConsumesLoadSlotButDoesNotIncreaseMLP) {
+    initLLVMAArch64();
+    AArch64TestContext TC;
+    AArch64MLPAnalyzer analyzer;
+    auto instrs = parseAsm(TC, "ldr x1, [x1]\nldr x4, [sp]\nldr x5, [x4]");
+    ASSERT_EQ(instrs.size(), 3u);
+    float ratio = 0.0f;
+    auto score = [&](unsigned slots) {
+        analyzer.setWindowResources({0, slots, 0, 0, 100});
+        return analyzer.compute_mlp(instrs, 8, DependencyKind::OOO, MLPWindowAssignmentKind::Forward,
+                                    *TC.STI, *TC.MCII, *TC.MRI, ratio, false);
+    };
+    EXPECT_FLOAT_EQ(score(2), 1.0f);
+    // The stack hit makes x4 available without introducing a miss dependency.
+    EXPECT_FLOAT_EQ(score(3), 4.0f / 3);
+    EXPECT_FLOAT_EQ(ratio, 1.0f);
+}
+
+TEST(MLPTest, OOOStackHitPropagatesExistingMissDependency) {
+    initLLVMAArch64();
+    AArch64TestContext TC;
+    AArch64MLPAnalyzer analyzer;
+    auto instrs = parseAsm(TC, "ldr x1, [x0]\nldr x4, [sp, x1]\nldr x5, [x4]");
+    ASSERT_EQ(instrs.size(), 3u);
+    float ratio = 0.0f;
+    float val = analyzer.compute_mlp(instrs, 8, DependencyKind::OOO, MLPWindowAssignmentKind::Forward,
+                                     *TC.STI, *TC.MCII, *TC.MRI, ratio, false);
+    EXPECT_FLOAT_EQ(val, 1.0f);
+    // First window has one independent and one dependent miss. Last has one independent miss.
+    EXPECT_FLOAT_EQ(ratio, 0.75f);
+}
+
+TEST(MLPTest, OOOLineReuseHitDoesNotStartMissDependency) {
+    initLLVMAArch64();
+    AArch64TestContext TC;
+    AArch64MLPAnalyzer analyzer;
+    auto instrs = parseAsm(TC, "ldr x1, [x0]\nadd x2, x1, #1\nldr x4, [x0, #8]\nldr x5, [x4]");
+    ASSERT_EQ(instrs.size(), 4u);
+    float ratio = 0.0f;
+    float val = analyzer.compute_mlp(instrs, 8, DependencyKind::OOO, MLPWindowAssignmentKind::Forward,
+                                     *TC.STI, *TC.MCII, *TC.MRI, ratio, false);
+    EXPECT_FLOAT_EQ(val, 4.0f / 3);
+    EXPECT_FLOAT_EQ(ratio, 1.0f);
+}
