@@ -548,11 +548,15 @@ SOG: integer divide "5 to 12" / "5 to 20", "Early termination is possible, depen
 values" (l.428-429, l.482-483); FP divide and square root ranges (l.852-854, l.879-881,
 l.1403-1408, l.1431-1453); load latencies assume an L1 hit (l.602, l.996, l.1633); unaligned
 penalties (sec. 4.5, l.2110-2117). Implementation (project policy: a data-dependent value takes its
-best value; occupancy = best throughput rounded up): integer divide latency 5 and divider 5 cycles
+best value): integer divide latency 5 and divider 5 cycles
 for both forms (`[a76_div_best]`); FP divide / square root the shortest latency
-and `ceil(1 / best throughput)` cycles ([docs.md](docs.md) section 4.I); L1 hits;
+and a TableGen occupancy of `ceil(1 / best throughput)` cycles ([docs.md](docs.md) section 4.I); L1 hits;
 aligned accesses. Effect: optimistic for divide-heavy code (a divide can take up to 12 or 20
 cycles).
+
+The occupancy figures in the instruction tables describe MCA. Facile uses 1.75 divider
+cycles for scalar H/S and 3.5 for scalar D and ASIMD 2S, for both FDIV and FSQRT.
+It sums these costs before dividing by the number of units ([docs.md](docs.md) section 4.I).
 
 <a id="d-2"></a>
 **D-2. Throughput as resource occupancy.**

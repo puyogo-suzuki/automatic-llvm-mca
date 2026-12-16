@@ -31,6 +31,32 @@ static facile::FacileResult runFacileAArch64Widths(const AArch64TestContext &TC,
     return runFacile(TC, asm_code, O);
 }
 
+TEST(FacileTest, EveryLiveInReadDependsOnPreviousIteration) {
+    initLLVMAArch64();
+    for (const char *Cpu : {"cortex-a76", "cortex-a78", "cortex-x1", "cortex-a720", "firestorm", "icestorm"}) {
+        SCOPED_TRACE(Cpu);
+        LocalModelContext TC(Cpu);
+        // Only the load closes the recurrence. The other read aliases X0 via W0.
+        for (const char *Body : {"add w9,w0,#3\nldr x1,[x0]\nadd x0,x1,#8",
+                                 "ldr x1,[x0]\nadd w9,w0,#3\nadd x0,x1,#8"}) {
+            EXPECT_NEAR(runFacileAArch64(TC, Body).PrecedenceBound, 5.0, kSogFacileTol);
+            EXPECT_DOUBLE_EQ(runFacileAArch64(TC, Body, false).PrecedenceBound, 0.0);
+        }
+        // A new definition cuts off the dependence on the previous iteration.
+        EXPECT_DOUBLE_EQ(runFacileAArch64(TC, "add x9,x0,#3\nadd x0,x2,#1\nldr x1,[x0]\nadd x0,x1,#8").PrecedenceBound, 0.0);
+    }
+}
+
+TEST(FacileTest, FmlaUsesSlowestMatchingInput) {
+    for (const char *Cpu : {"cortex-a76", "cortex-a78", "cortex-x1", "cortex-a720"}) {
+        SCOPED_TRACE(Cpu);
+        // Only the accumulator has the two-cycle bypass. The multiply also needs v0.
+        EXPECT_NEAR(sogFacile(Cpu, "fmla v0.4s,v1.4s,v2.4s").PrecedenceBound, 2.0, kSogFacileTol);
+        EXPECT_NEAR(sogFacile(Cpu, "fmla v0.4s,v0.4s,v2.4s").PrecedenceBound, 4.0, kSogFacileTol);
+        EXPECT_NEAR(sogFacile(Cpu, "fmla v0.4s,v1.4s,v0.4s").PrecedenceBound, 4.0, kSogFacileTol);
+    }
+}
+
 // A value that round-trips through memory across the backedge is a real
 // loop-carried recurrence.  The store and the load index the same base with
 // DIFFERENT registers (x1 vs x2), so a one-iteration lag cannot be ruled out
@@ -924,20 +950,22 @@ TEST(FacileTest, AppleFpDivSqrtLatencyPerForm) {
     EXPECT_NEAR(fpChainLatency("icestorm", "fsqrt v0.2d, v0.2d\n"), 15.0, 0.01);
 }
 
-// Occupancy of the divider (docs/docs.md section 4.I): the BEST throughput of the SOG range,
-// rounded up to whole cycles.  Two independent instructions -> PortBound = twice the
-// per-instruction time on the unit(s).
-TEST(FacileTest, FpDivSqrtOccupancyIsBestThroughputRoundedUp) {
-    initLLVMAArch64();
+// The SOG gives whole-core throughput. X1 has two divider units.
+TEST(FacileTest, FpDivSqrtFractionalOccupancy) {
     auto port = [](const char *cpu, const std::string &code) {
-        AArch64TestContext TC(cpu);
-        return runFacileAArch64(TC, code).PortBound;
+        return sogFacile(cpu, code).PortBound;
     };
-    // X1 (V0/V2 pair): scalar D best 4/7 -> 1.75 cycles -> 2 per instruction; S 8/7 -> 1;
-    // ASIMD Q-form F32 2/7 -> 3.5.
-    EXPECT_NEAR(port("cortex-x1", "fdiv d0, d8, d9\nfdiv d1, d8, d9\n"), 4.0, 0.01);
-    EXPECT_NEAR(port("cortex-x1", "fdiv s0, s8, s9\nfdiv s1, s8, s9\n"), 2.0, 0.01);
-    EXPECT_NEAR(port("cortex-x1", "fdiv v0.4s, v8.4s, v9.4s\nfdiv v1.4s, v8.4s, v9.4s\n"), 7.0, 0.01);
+    for (const char *Cpu : {"cortex-a76", "cortex-a78", "cortex-x1"}) {
+        SCOPED_TRACE(Cpu);
+        const double Units = std::string(Cpu) == "cortex-x1" ? 2 : 1;
+        for (const char *Op : {"fdiv h0,h1,h2", "fsqrt h0,h1", "fdiv s0,s1,s2", "fsqrt s0,s1"})
+            EXPECT_DOUBLE_EQ(port(Cpu, Op), 1.75 / Units) << Op;
+        for (const char *Op : {"fdiv d0,d1,d2", "fsqrt d0,d1", "fdiv v0.2s,v1.2s,v2.2s", "fsqrt v0.2s,v1.2s"})
+            EXPECT_DOUBLE_EQ(port(Cpu, Op), 3.5 / Units) << Op;
+        // Fractional and integral forms share the divider. Sum before dividing by unit count.
+        EXPECT_DOUBLE_EQ(port(Cpu, "fdiv d0,d1,d2\nfsqrt s3,s4\nfdiv v5.4s,v6.4s,v7.4s"), 12.25 / Units);
+        EXPECT_NEAR(sogFacile(Cpu, "fsqrt d0,d0").EstimatedCycles, 7.0, kSogFacileTol);
+    }
     // A720: scalar fully pipelined (1); ASIMD as the table prints it (Q-form F16 1/8, Q-form F64 1/2).
     EXPECT_NEAR(port("cortex-a720", "fdiv d0, d8, d9\nfdiv d1, d8, d9\n"), 2.0, 0.01);
     EXPECT_NEAR(port("cortex-a720", "fdiv v0.8h, v8.8h, v9.8h\nfdiv v1.8h, v8.8h, v9.8h\n"), 16.0, 0.01);
@@ -1052,12 +1080,23 @@ TEST(FacileTest, AppleSharedResources) {
     }
 }
 
+TEST(FacileTest, AppleBranchesUseOnlyExecutionResources) {
+    for (const char *Cpu : {"firestorm", "icestorm"}) {
+        SCOPED_TRACE(Cpu);
+        // At most one of these two backedges can be taken on a given pass.
+        auto Res = sogFacile(Cpu, "add x2,x3,#1\ncbnz x0,#-4\ncbnz x1,#-8");
+        EXPECT_DOUBLE_EQ(Res.PortBound, 1.0);
+        EXPECT_DOUBLE_EQ(Res.EstimatedCycles, 1.0);
+        EXPECT_DOUBLE_EQ(sogFacile(Cpu, "b #8").PortBound, 0.5);
+    }
+}
+
 TEST(FacileTest, AppleFusionConditions) {
     for (const char *Cpu : {"firestorm", "icestorm"}) {
         SCOPED_TRACE(Cpu);
         auto Uops = [&](const char *Body) { return sogFacile(Cpu, Body).TotalMicroOps; };
         EXPECT_EQ(Uops("cmp x1, x2\nb.eq #4"), 1u);
-        EXPECT_DOUBLE_EQ(sogFacile(Cpu, "cmp x1, x2\nb.eq #-4").PortBound, 1);
+        EXPECT_DOUBLE_EQ(sogFacile(Cpu, "cmp x1, x2\nb.eq #-4").PortBound, 0.5);
         EXPECT_DOUBLE_EQ(sogFacile(Cpu, "cmp x1, x2\nb.eq #4").PortBound, 0.5);
         EXPECT_EQ(Uops("cmp x1, x2, lsl #1\nb.eq #4"), 2u);
         EXPECT_EQ(Uops("subs x0, x0, #1\nb.ne #4"), 1u);

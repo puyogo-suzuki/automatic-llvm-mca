@@ -575,10 +575,14 @@ values" (l.699-700, l.787-788); FP divide and square root ranges (l.1213-1215, l
 l.1809-1813, l.1852-1861); load latencies assume an L1 hit (l.957, l.1367, l.2061); unaligned
 penalties (sec. 4.5, l.2545-2551); "MOV Wd, Wn / MOV Xd, Xn ... may not be executed with zero latency
 under certain conditions" (l.2858). Implementation (project policy: a data-dependent value takes its
-best value; occupancy = best throughput rounded up): integer divide latency 5 and divider 5 cycles
-for both forms (`[a78_div_best]`); FP divide / square root the shortest latency and `ceil(1 / best
+best value): integer divide latency 5 and divider 5 cycles
+for both forms (`[a78_div_best]`); FP divide / square root the shortest latency and a TableGen occupancy of `ceil(1 / best
 throughput)` cycles ([docs.md](docs.md) section 4.I); L1 hits; aligned accesses; register MOVs always
 zero latency. Effect: optimistic for divide-heavy code.
+
+The occupancy figures in the instruction tables describe MCA. Facile uses 1.75 divider
+cycles for scalar H/S and 3.5 for scalar D and ASIMD 2S, for both FDIV and FSQRT.
+It sums these costs before dividing by the number of units ([docs.md](docs.md) section 4.I).
 
 <a id="d-2"></a>
 **D-2. Throughput as resource occupancy.**

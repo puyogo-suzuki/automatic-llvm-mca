@@ -285,7 +285,7 @@ TEST(A78SogTest, FpScalar) {
     EXPECT_EQ(a78Desc("fdiv s0, s1, s2").NumMicroOps, 1u);
     EXPECT_EQ(a78Desc("fdiv v0.4s, v1.4s, v2.4s").NumMicroOps, 1u);
     EXPECT_EQ(a78Desc("fsqrt s0, s1").ResourceCycles["A78UnitFDiv"], 2u);
-    EXPECT_NEAR(a78Cycles("fdiv d0, d2, d1\nfcvtzs w1, d3\nfrinta d4, d5"), 4.0, kTol);
+    EXPECT_NEAR(a78Cycles("fdiv d0, d2, d1\nfcvtzs w1, d3\nfrinta d4, d5"), 3.5, kTol);
     // Converts: vec to vec 2 1 V0; vec to gen 3 1 V0; gen to vec 3 1 M0 (one cycle).
     A78InstInfo Fcvt = a78Desc("fcvt s0, d1");
     EXPECT_EQ(Fcvt.MaxLatency, 2u);

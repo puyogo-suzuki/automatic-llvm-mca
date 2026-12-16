@@ -270,9 +270,9 @@ TEST(X1SogTest, FpScalar) {
         EXPECT_EQ(I.ResourceCycles["V1UnitV02"], 1u) << D.Asm;
         EXPECT_EQ(I.ResourceCycles["X1UnitFDiv"], D.Occ) << D.Asm;
     }
-    // Two FDIV D: 4 cycles on each of the two dividers (ceil(2 / (4/7)), D-2), 4 per iteration;
+    // Two FDIV D take 3.5 cycles on the pair of dividers in Facile.
     // FRINT and FCVT (V02) beside them do not wait for the dividers (D-3).
-    EXPECT_NEAR(x1Cycles("fdiv d0, d2, d1\nfdiv d3, d2, d1\nfrinta d4, d5\nfcvtzs w1, d6"), 4.0, kTol);
+    EXPECT_NEAR(x1Cycles("fdiv d0, d2, d1\nfdiv d3, d2, d1\nfrinta d4, d5\nfcvtzs w1, d6"), 3.5, kTol);
     // V02: FDIV 1 + FRINTA 1 + FCVTZS 2 + FRINTX 1 = 5 cycles on two pipes.
     EXPECT_NEAR(x1Cycles("fdiv d0, d2, d1\nfrinta d4, d5\nfcvtzs w1, d6\nfrintx d7, d8"), 2.5, kTol);
     // FMADD 4 (2) and the FMUL -> accumulator forwarding (notes 2, 3, l.1297-1302).

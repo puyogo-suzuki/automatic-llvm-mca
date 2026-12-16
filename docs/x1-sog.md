@@ -604,9 +604,13 @@ l.1857-1866); load latencies assume an L1 hit (l.961, l.1374, l.2076); unaligned
 l.2566-2572); "The last 3 instructions may not be executed with zero latency under certain
 conditions" (l.2879). Implementation (project policy, as for the A78, [a78-sog.md](a78-sog.md) D-1):
 integer divide latency 5 and divider 5 cycles for both forms (`[x1_div_best]`); FP divide / square
-root the shortest latency and `ceil(2 / best throughput)` cycles of one unit ([docs.md](docs.md)
+root the shortest latency and a TableGen occupancy of `ceil(2 / best throughput)` cycles of one unit ([docs.md](docs.md)
 4.I); L1 hits; aligned accesses; register MOVs always zero latency. Effect: optimistic for
 divide-heavy code.
+
+The occupancy figures in the instruction tables describe MCA. Facile uses 1.75 divider
+cycles for scalar H/S and 3.5 for scalar D and ASIMD 2S, for both FDIV and FSQRT.
+It sums these costs before dividing by the number of units ([docs.md](docs.md) section 4.I).
 
 <a id="d-2"></a>
 **D-2. Throughput as resource occupancy.**
@@ -615,7 +619,7 @@ throughput T on `n` pipelines holds them `n / T` cycles in total (rounded up whe
 the A78 ([a78-sog.md](a78-sog.md) D-2); e.g. FP convert to GPR 2 V02-cycles (T = 1 on two V02
 pipes), UMOV 4 V-cycles (T = 1 on four V pipes), Q-form F16 converts 4 V02-cycles (T = 1/2), LD4 Q 6
 L-cycles (T = 1/2), ST4 one lane B/H/S 2 L01-cycles (2 / (4/3) = 1.5, rounded up, so 1 per cycle
-instead of 4/3), FDIV D 4 divider cycles (2 / (4/7) = 3.5, so 1/2 instead of 4/7 per cycle). Facile
+instead of 4/3), FDIV D 4 divider cycles in MCA and 3.5 in Facile ([D-1](#d-1)). Facile
 divides the cycles of each resource by its units, so another instruction may use the other units
 meanwhile, which the SOG neither states nor excludes.
 

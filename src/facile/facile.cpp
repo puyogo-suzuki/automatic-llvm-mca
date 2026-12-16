@@ -14,7 +14,6 @@
 #include <cstdlib>
 #include <map>
 #include <queue>
-#include <set>
 #include <vector>
 
 namespace facile {
@@ -154,6 +153,23 @@ double calculateIssueBound(const llvm::MCSchedModel &SM,
     return std::max(UopBound, MopBound);
 }
 
+// LLVM represents occupancy in whole cycles. The A76/A78/X1 WriteFDS_7c2
+// and WriteFDS_7c4 rows round 7/4 and 7/2 up on the dedicated divider.
+// Keep the ordinary vector pipe issue and all integral forms unchanged.
+// See docs/docs.md section 4.I for the scalar and ASIMD forms.
+unsigned fractionalDivider(const llvm::MCSchedModel &SM, CpuModel Model) {
+    llvm::StringRef Name;
+    switch (Model) {
+    case CpuModel::A76: Name = "N1UnitFDiv"; break;
+    case CpuModel::A78: Name = "A78UnitFDiv"; break;
+    case CpuModel::X1:  Name = "X1UnitFDiv"; break;
+    default: return 0;
+    }
+    for (unsigned r = 1; r < SM.NumProcResourceKinds; ++r)
+        if (Name == SM.getProcResource(r)->Name) return r;
+    return 0;
+}
+
 // 2. Calculate Execution Ports Contention Bound
 double calculatePortUsageBound(const llvm::MCSubtargetInfo &STI,
                                const llvm::MCInstrInfo &MCII,
@@ -164,8 +180,11 @@ double calculatePortUsageBound(const llvm::MCSubtargetInfo &STI,
     const llvm::MCSchedModel &SM = STI.getSchedModel();
     unsigned NumProcResources = SM.NumProcResourceKinds;
     std::vector<double> ProcResUsage(NumProcResources, 0.0);
-    const bool Apple = getCpuTraits(STI).Fusion == FusionTable::Apple;
-    unsigned TakenBranches = 0;
+    const CpuTraits &Traits = getCpuTraits(STI);
+    const unsigned Divider = fractionalDivider(SM, Traits.Model);
+    // Disabled because a static region can contain mutually exclusive branches.
+    // const bool Apple = Traits.Fusion == FusionTable::Apple;
+    // unsigned TakenBranches = 0;
 
     for (size_t i = 0; i < SimInstrs.size(); ++i) {
         if (i < FusedMask.size() && FusedMask[i])
@@ -173,18 +192,16 @@ double calculatePortUsageBound(const llvm::MCSubtargetInfo &STI,
         const auto &Inst = SimInstrs[i];
         const llvm::MCInst *MCI = (i < MCInsts.size()) ? MCInsts[i] : nullptr;
         const llvm::MCInstrDesc &MCID = MCII.get(Inst->getOpcode());
-        
-        // Approximate steady-state direction for direct conditional branches.
-        // A backward branch normally closes the loop. Unconditional branches
-        // always redirect fetch, including indirect jumps and returns.
-        if (Apple && (MCID.isBranch() || MCID.isCall() || MCID.isReturn())) {
-            if (!MCID.isConditionalBranch()) {
-                ++TakenBranches;
-            } else if (MCI && MCI->getNumOperands()) {
-                const auto &Target = MCI->getOperand(MCI->getNumOperands() - 1);
-                if (Target.isImm() && Target.getImm() <= 0) ++TakenBranches;
-            }
-        }
+
+        // if (Apple && (MCID.isBranch() || MCID.isCall() || MCID.isReturn())) {
+        //     if (!MCID.isConditionalBranch()) {
+        //         ++TakenBranches;
+        //     } else if (MCI && MCI->getNumOperands()) {
+        //         const auto &Target = MCI->getOperand(MCI->getNumOperands() - 1);
+        //         if (Target.isImm() && Target.getImm() <= 0) ++TakenBranches;
+        //     }
+        // }
+
         const llvm::MCSchedClassDesc *SCDesc = resolveSchedClass(STI, MCII, MCID.getSchedClass(), MCI);
         if (!SCDesc) continue;
 
@@ -193,14 +210,20 @@ double calculatePortUsageBound(const llvm::MCSubtargetInfo &STI,
             unsigned ProcResIdx = WPR->ProcResourceIdx;
             unsigned Cycles = WPR->ReleaseAtCycle - WPR->AcquireAtCycle;
             if (Cycles == 0) continue; // Skip entries that consume 0 resource cycles
-            if (ProcResIdx < NumProcResources) {
-                ProcResUsage[ProcResIdx] += Cycles;
+            if (ProcResIdx >= NumProcResources) continue;
+            double Occupancy = Cycles;
+            if (Divider && ProcResIdx == Divider) {
+                if (Cycles == 2) Occupancy = 7.0 / 4;
+                if (Cycles == 4) Occupancy = 7.0 / 2;
             }
+            ProcResUsage[ProcResIdx] += Occupancy;
         }
     }
 
-    double MaxPortBound = TakenBranches;
-    BottleneckPortName = TakenBranches ? "TakenBranch" : "None";
+    // double MaxPortBound = TakenBranches;
+    // BottleneckPortName = TakenBranches ? "TakenBranch" : "None";
+    double MaxPortBound = 0.0;
+    BottleneckPortName = "None";
 
     for (unsigned r = 1; r < NumProcResources; ++r) {
         const llvm::MCProcResourceDesc *PRD = SM.getProcResource(r);
@@ -247,18 +270,6 @@ bool isStoreWritebackDef(const llvm::mca::Instruction &Inst, const llvm::mca::Wr
     return false;
 }
 
-// Latency of a loop-carried edge from `Writer` to use slot `Slot` of `Reader`:
-// the per-operand latency of getEdgeLatency(), or the writer's instruction
-// latency if `Slot` is out of range.
-double loopCarriedEdgeLatency(const llvm::MCSubtargetInfo &STI,
-                              const llvm::mca::Instruction &Writer,
-                              const llvm::mca::Instruction &Reader,
-                              size_t Slot, unsigned Reg) {
-    const auto &Uses = Reader.getUses();
-    return (Slot < Uses.size()) ? getEdgeLatency(STI, Writer, Uses[Slot], Reg)
-                                : getInstLatency(Writer);
-}
-
 // 3. Build Read-After-Write (RAW) Register Dependency Graph
 //
 // One node per instruction, plus one extra node per store with a writeback (see
@@ -277,15 +288,23 @@ std::vector<std::vector<DependencyEdge>> buildDependencyGraph(
     // def latency applies (they differ for a writeback node).
     struct Writer { size_t Node; size_t Inst; };
     std::map<unsigned, Writer> LastWriter;
-    // Instruction index + the index of the USE SLOT within that instruction's
-    // getUses(), so that the loop-carried edge built in Pass 2 can be given
-    // the same per-operand ReadAdvance treatment as the intra-iteration ones.
-    std::map<unsigned, std::pair<size_t, size_t>> FirstReader;
-    std::set<unsigned> DefinedRegs;
-    // Address-register reads of writeback nodes that happen before the register is
-    // redefined in the iteration: they read the previous iteration's value.
-    struct EarlyRead { size_t Node; size_t Inst; size_t Slot; unsigned Reg; };
-    std::vector<EarlyRead> EarlyReads;
+    // Every use before a local definition reads the previous iteration's
+    // value. Keep the actual operand because each slot can have its own
+    // ReadAdvance, even when two operands name the same register.
+    struct LiveIn { size_t Node; const llvm::mca::ReadState *Use; unsigned Reg; };
+    std::vector<LiveIn> LiveIns;
+
+    auto addRead = [&](const Writer &W, size_t Node, const llvm::mca::ReadState &Use,
+                       unsigned Reg, unsigned Distance) {
+        const double Lat = getEdgeLatency(STI, *SimInstrs[W.Inst], Use, Reg);
+        auto &Edges = Adj[W.Node];
+        // Both passes visit operands in instruction order. Parallel RAW
+        // constraints require the slowest of the matching operands.
+        if (!Edges.empty() && Edges.back().Target == Node && Edges.back().Distance == Distance)
+            Edges.back().Latency = std::max(Edges.back().Latency, Lat);
+        else
+            Edges.push_back({Node, Lat, Distance});
+    };
 
     // Pass 1: Intra-iteration dependencies & Live-In reads
     for (size_t i = 0; i < N; ++i) {
@@ -297,34 +316,18 @@ std::vector<std::vector<DependencyEdge>> buildDependencyGraph(
             Adj.emplace_back();
         }
 
-        size_t UseSlot = 0;
         llvm::SmallVector<unsigned, 4> Keys;
         for (const auto &Op : Inst->getUses()) {
             regKeys(Op.getRegisterID(), Keys);
-            size_t ThisSlot = UseSlot++;
-            if (Keys.empty()) continue;
-
             const bool IsAddressUse = AddrOp >= 0 && Op.getDescriptor().OpIndex >= AddrOp;
-            // One edge per producing node even when several register units of a tuple
-            // were written by the same instruction.
-            llvm::SmallVector<size_t, 4> EdgeFrom;
             for (unsigned Reg : Keys) {
-                if (DefinedRegs.find(Reg) == DefinedRegs.end()) {
-                    if (FirstReader.find(Reg) == FirstReader.end()) {
-                        FirstReader[Reg] = {i, ThisSlot};
-                    }
-                }
-
-                if (IsAddressUse && DefinedRegs.find(Reg) == DefinedRegs.end())
-                    EarlyReads.push_back({WbNode, i, ThisSlot, Reg});
-
                 auto it = LastWriter.find(Reg);
-                if (it != LastWriter.end() && it->second.Inst < i) {
-                    if (llvm::is_contained(EdgeFrom, it->second.Node)) continue;
-                    EdgeFrom.push_back(it->second.Node);
-                    double Lat = getEdgeLatency(STI, *SimInstrs[it->second.Inst], Op, Reg);
-                    Adj[it->second.Node].push_back({i, Lat, 0});
-                    if (IsAddressUse) Adj[it->second.Node].push_back({WbNode, Lat, 0});
+                if (it != LastWriter.end()) {
+                    addRead(it->second, i, Op, Reg, 0);
+                    if (IsAddressUse) addRead(it->second, WbNode, Op, Reg, 0);
+                } else if (LoopCarried) {
+                    LiveIns.push_back({i, &Op, Reg});
+                    if (IsAddressUse) LiveIns.push_back({WbNode, &Op, Reg});
                 }
             }
         }
@@ -333,35 +336,17 @@ std::vector<std::vector<DependencyEdge>> buildDependencyGraph(
             regKeys(Op.getRegisterID(), Keys);
             for (unsigned Reg : Keys) {
                 LastWriter[Reg] = {(AddrOp >= 0 && isStoreWritebackDef(*Inst, Op)) ? WbNode : i, i};
-                DefinedRegs.insert(Reg);
             }
         }
     }
 
-    // Pass 2: Loop-carried dependencies (LastWriter -> FirstReader across iterations).
-    // Skipped when the caller says the region is not a recurrence (see
-    // computeFacilePrediction()): then only the intra-iteration edges above remain.
-    if (!LoopCarried) return Adj;
-    for (const auto &entry : FirstReader) {
-        unsigned Reg = entry.first;
-        size_t ReaderIdx = entry.second.first;
-        size_t ReaderSlot = entry.second.second;
-        auto it = LastWriter.find(Reg);
-        if (it != LastWriter.end()) {
-            double Lat = loopCarriedEdgeLatency(STI, *SimInstrs[it->second.Inst], *SimInstrs[ReaderIdx],
-                                                ReaderSlot, Reg);
-            Adj[it->second.Node].push_back({ReaderIdx, Lat, 1});
-        }
+    // Pass 2: every live-in use, including writeback address reads, sees
+    // the last definition from the preceding iteration (if one exists).
+    for (const LiveIn &Read : LiveIns) {
+        auto it = LastWriter.find(Read.Reg);
+        if (it != LastWriter.end())
+            addRead(it->second, Read.Node, *Read.Use, Read.Reg, 1);
     }
-    // The writeback nodes' own loop-carried reads (the base register updates itself).
-    for (const EarlyRead &E : EarlyReads) {
-        auto it = LastWriter.find(E.Reg);
-        if (it == LastWriter.end()) continue;
-        double Lat = loopCarriedEdgeLatency(STI, *SimInstrs[it->second.Inst], *SimInstrs[E.Inst],
-                                            E.Slot, E.Reg);
-        Adj[it->second.Node].push_back({E.Node, Lat, 1});
-    }
-
     return Adj;
 }
 
@@ -620,7 +605,7 @@ void addMemoryDependencies(const llvm::MCInstrInfo &MCII,
         // Pass 2: loop-carried.  A load with no preceding aliasing store in the
         // region reads a value that, in steady state, the region's LAST
         // aliasing store produced in the previous iteration -- the memory
-        // analogue of the LastWriter -> FirstReader edge in
+        // analogue of the last writer -> live-in read edge in
         // buildDependencyGraph()'s Pass 2.  Requires a loop-invariant base.
         if (!loopInvariant(L.base_reg)) continue;
         for (size_t i = N; i-- > 0;) {

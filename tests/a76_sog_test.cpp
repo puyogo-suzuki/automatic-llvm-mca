@@ -234,9 +234,8 @@ TEST(A76SogTest, FpScalar) {
     EXPECT_EQ(Fdiv.ResourceCycles["N1UnitV0"], 1u);
     EXPECT_EQ(a76Desc("fdiv s0, s1, s2").ResourceCycles["N1UnitFDiv"], 2u);  // 4/7
     EXPECT_EQ(a76Desc("fsqrt d0, d1").ResourceCycles["N1UnitFDiv"], 4u);
-    // A divide does not block the other V0 uops (D-3): FDIV D (4 on the divider) with FCVTZS (V0 + V1)
-    // and FRINTA (V0): 4, not 4 + 1 + 1 = 6 cycles of V0.
-    EXPECT_NEAR(a76Cycles("fdiv d0, d2, d1\nfcvtzs w1, d3\nfrinta d4, d5"), 4.0, kTol);
+    // Facile charges 3.5 divider cycles. The three V0 issues can overlap them.
+    EXPECT_NEAR(a76Cycles("fdiv d0, d2, d1\nfcvtzs w1, d3\nfrinta d4, d5"), 3.5, kTol);
     // FMA accumulator 4(2); FMUL -> FMA accumulator 1 (notes 2, 3).
     EXPECT_NEAR(a76Cycles("fmadd d0, d1, d2, d0"), 2.0, kTol);
     // fmul (-> accumulator 3 - 2 = 1) + fmadd (4) + fmov (2) around the loop: 7.  The vector forms
