@@ -44,6 +44,10 @@ struct WindowResources {
     unsigned StoreSlots = 0;      // stores in flight (an STP counts as 2)
     unsigned BranchSlots = 0;     // branches (incl. calls/returns) in flight
     unsigned MaxInsts = 0;        // absolute cap on instructions in the window; 0 = struct unused
+    unsigned IntegerRegisters = 0;
+    unsigned VectorRegisters = 0;
+    unsigned FlagRegisters = 0;
+    unsigned RetireGroups = 0;    // Apple coalesced retire queue
     bool enabled() const { return MaxInsts != 0; }
 };
 

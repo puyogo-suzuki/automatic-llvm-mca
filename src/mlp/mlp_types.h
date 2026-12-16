@@ -53,6 +53,11 @@ struct MLPInstInfo {
     short load_slots = 0;
     short store_slots = 0;
     short branch_slots = 0;
+    short integer_regs = 0;
+    short vector_regs = 0;
+    short flag_regs = 0;
+    bool eliminated = false;
+    bool ends_group = false;
     RegDeps io_regs;
     MemAccessInfo mem_info;
 

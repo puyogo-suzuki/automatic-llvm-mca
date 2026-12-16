@@ -58,33 +58,19 @@ llvm::StringMap<CpuTraits> buildTable() {
     T["neoverse-v1"] = V1;
 
     CpuTraits Ice;  Ice.Model = CpuModel::Icestorm;
-    // MLP window limits, from Dougall Johnson's Icestorm page
-    // (https://dougallj.github.io/applecpu/icestorm.html): ~111 renames in flight,
-    // 30 load buffers, 18 store buffers.  The page gives NO branch limit (0 =
-    // unlimited here, so the window can come out too wide), no retire-group size
-    // (MaxInsts reuses Firestorm's "at most 7 uops per group": ~60 groups * 7), and
-    // itself warns the M1 does not use "an entirely conventional reorder buffer" so
-    // the figures "may or may not be accurate".
+    // Approximate in-flight limits from https://dougallj.github.io/applecpu/
+    // (icestorm.html and firestorm.html). Treat PRF estimates as available
+    // destinations. Icestorm has no published flags or branch limit. Assume
+    // Firestorm group packing for its ~60 groups. MaxInsts bounds loop walks.
     Ice.ZeroLatencyMov = true;
     Ice.Fusion = FusionTable::Apple;
-    Ice.MlpWindow = {111, 30, 18, 0, 60 * 7};
+    Ice.MlpWindow = {111, 30, 18, 0, 60 * 7, 79, 87, 0, 60};
     T["icestorm"] = Ice;
     CpuTraits Fire; Fire.Model = CpuModel::Firestorm;
-    // MLP window limits, from Dougall Johnson's Firestorm page
-    // (https://dougallj.github.io/applecpu/firestorm.html).  There is no Arm SOG
-    // for Apple cores, so these are not SOG values; the page's numbers are
-    // approximate ("~").
-    //   rename retire queue ~623 entries: every write to an architectural register
-    //     takes one (add/mov 1, adds/ldp 2, cbz/str 0);
-    //   ~130 loads, ~60 stores, ~144 branches in flight;
-    //   MaxInsts: the coalesced retire queue holds ~330 retire groups of at most 7
-    //     uops, so no window holds more than 330 * 7 instructions (the page quotes
-    //     "over 2200 nop").  The group-forming rules themselves are not modelled.
-    // The physical register files are deliberately not used (the page marks their
-    // sizes uncertain).
+    // Use the upper end of the estimated 380-394 integer registers.
     Fire.ZeroLatencyMov = true;
     Fire.Fusion = FusionTable::Apple;
-    Fire.MlpWindow = {623, 130, 60, 144, 330 * 7};
+    Fire.MlpWindow = {623, 130, 60, 144, 330 * 7, 394, 432, 128, 330};
     T["firestorm"] = Fire;
 
     return T;

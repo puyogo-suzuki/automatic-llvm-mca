@@ -1,4 +1,6 @@
 #include "mlp/mlp_analyzer.h"
+#include "cpu/sched_model.h"
+#include "llvm-source/llvm/lib/Target/AArch64/MCTargetDesc/AArch64MCTargetDesc.h"
 #include <algorithm>
 #include <bitset>
 #include <cmath>
@@ -14,6 +16,35 @@
 using namespace llvm;
 
 namespace {
+
+// RRQ entries are charged separately, including for eliminated copies.
+// Match the 64-bit copy predicate in both Apple scheduling models.
+static void appleWindowCosts(MLPInstInfo &I, const MCInst &Inst, const MCInstrDesc &Desc,
+                             const MCRegisterInfo &MRI, bool ice) {
+    using namespace AArch64;
+    unsigned op = Inst.getOpcode();
+    I.ends_group = Desc.isConditionalBranch();
+    bool copy = (op == ORRXrs && Inst.getOperand(1).getReg() == XZR &&
+                 Inst.getOperand(2).getReg() != XZR && Inst.getOperand(3).getImm() == 0) ||
+                (op == ORRv16i8 && Inst.getOperand(1).getReg() == Inst.getOperand(2).getReg());
+    bool zero = (op == MOVZXi || op == MOVZWi || op == MOVIv16b_ns || op == MOVIv2d_ns) &&
+                Inst.getOperand(1).isImm() && Inst.getOperand(1).getImm() == 0;
+    I.eliminated = copy || zero || op == NOP || op == B ||
+                   (op == HINT && Inst.getOperand(0).getImm() == 0) ||
+                   op == MOVZXi || op == MOVZWi || op == MOVNXi || op == MOVNWi ||
+                   (ice && (op == ADR || op == ADRP));
+    if (copy || zero) return;
+
+    // Count one narrow alias per destination, including each member of a
+    // register tuple. WSP is in GPR32sp. Zero registers were filtered earlier.
+    for (unsigned reg : I.io_regs.outputs) {
+        if (reg == NZCV) ++I.flag_regs;
+        for (MCRegister sub : MRI.subregs_inclusive(reg)) {
+            if (MRI.getRegClass(GPR32spRegClassID).contains(sub)) ++I.integer_regs;
+            if (MRI.getRegClass(FPR8RegClassID).contains(sub)) ++I.vector_regs;
+        }
+    }
+}
 
 static int getNumMicroOps(const llvm::MCInst &Inst, const llvm::MCSubtargetInfo &STI, const llvm::MCInstrInfo &MCII) {
     const llvm::MCSchedModel &SM = STI.getSchedModel();
@@ -102,6 +133,8 @@ std::vector<MLPInstInfo> buildInstInfos(
     const MLPAnalyzer* Analyzer) {
     int n = instrs.size();
     std::vector<MLPInstInfo> inst_infos(n);
+    const bool apple = Analyzer->windowResources().enabled() && STI.getTargetTriple().isAArch64();
+    const bool ice = apple && getCpuTraits(STI).Model == CpuModel::Icestorm;
     for (int i = 0; i < n; ++i) {
         const MCInst& Inst = instrs[i].Inst;
         const MCInstrDesc& MCID = MCII.get(Inst.getOpcode());
@@ -154,6 +187,7 @@ std::vector<MLPInstInfo> buildInstInfos(
             if (!Analyzer->isZeroRegister(R, MRI)) inst_infos[i].io_regs.inputs.push_back(R);
         }
         inst_infos[i].rename_entries = static_cast<short>(inst_infos[i].io_regs.outputs.size());
+        if (apple) appleWindowCosts(inst_infos[i], Inst, MCID, MRI, ice);
     }
     return inst_infos;
 }

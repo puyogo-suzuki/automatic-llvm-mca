@@ -107,13 +107,25 @@ The static MLP analyzer (`MLPAnalyzer`) runs a sliding-window sweep over the ins
     For each load instruction index $i$, we open a speculative window:
     *   Instructions $j \ge i$ are added to the window.
     *   The window size is constrained by the sum of micro-ops ($\sum \text{uops} \le W$, where $W$ is the `--window-width` or reorder buffer size).
-    *   **Apple Firestorm and Icestorm (in-flight-limit window)**: the ROB of both Apple cores counts coalesced retire *groups* (up to 7 uops each; Firestorm ~330, Icestorm ~60), not uops, so for `--mcpu firestorm|icestorm` (or the aliases `fire|ice`) the window instead ends at the first instruction that would exceed any one of the limits on Dougall Johnson's pages (https://dougallj.github.io/applecpu/firestorm.html, https://dougallj.github.io/applecpu/icestorm.html; approximate "~" values). Cost per instruction: rename retire queue = one entry per architectural-register write (zero registers excluded, NZCV included: `add` 1, `adds`/`ldp` 2, `cbz`/`str` 0); loads (`ldp` counts 2; every load counts, including always-hit and stack loads); stores (`stp` counts 2); branches (all branch/call/return instructions); plus at most groups × 7 instructions. Firestorm: rename 623, loads 130, stores 60, branches 144, 330 × 7 instructions. Icestorm: rename ~111, loads 30, stores 18, **no branch limit** (the page gives none; 0 = unlimited in `WindowResources`, so the window can come out too wide), 60 × 7 instructions (the 7 is Firestorm's figure; Icestorm's page gives no group size). The Icestorm page itself warns that the M1 does not use "an entirely conventional reorder buffer" and its figures "may or may not be accurate". The group-forming rules and the physical register files are not modelled. An explicit `--window-width` overrides this and uses the plain uop window. The limits live in `cpu_traits.cpp` (`WindowResources`) and are handed to the analyzer by the frontend from the canonical CPU name (section 5.B; `MCSubtargetInfo::getCPU()` reports `apple-a14` for both Apple cores, so it cannot be used). Other cores are unchanged.
+    *   **Apple Firestorm and Icestorm** use the first exhausted resource in the table below. The frontend selects `WindowResources` in `cpu_traits.cpp` by canonical CPU name, including the aliases `fire` and `ice`. Both cores report `apple-a14` through LLVM. An explicit `--window-width` selects the plain uop window and bypasses all limits in this table.
+
+        | Core | Rename entries | Load slots | Store slots | Branches | Integer | FP/SIMD | NZCV | Retire groups |
+        |---|---:|---:|---:|---:|---:|---:|---:|---:|
+        | [Firestorm](https://dougallj.github.io/applecpu/firestorm.html) | 623 | 130 | 60 | 144 | 394 | 432 | 128 | 330 |
+        | [Icestorm](https://dougallj.github.io/applecpu/icestorm.html) | 111 | 30 | 18 | — | 79 | 87 | — | 60 |
+
+        Dougall Johnson's measurements are approximate. A dash means no limit is applied. The model treats physical register estimates as available destinations and uses the high end of Firestorm's estimated 380–394 integer registers. Each architectural write consumes a rename entry, including NZCV and eliminated moves. Writes to zero registers are discarded. Full-width register copies and recognized zero constants need no fresh physical destination. For example, `adds x0, x1, x2` uses two rename entries, one integer register and one flags register.
+
+        Loads and stores start a retire group. Conditional branches close it. The model packs up to seven uops per group, including at most four issuing uops. It assumes Firestorm's packing rules for Icestorm. It charges one issuing slot per scheduled uop except for recognized eliminated instructions such as NOPs and full-width copies. This approximation omits fusion and rate limits on immediate elimination. The groups × 7 instruction cap bounds the loop walk.
+
+        All branches, calls and returns consume branch slots regardless of direction. Load and store pairs consume two slots each. Even stack loads and other assumed hits occupy window resources. The static model holds those slots for the whole window and does not simulate dynamic buffer release or outstanding cache misses.
+
 3.  **Dependency Stall Check**:
     For each instruction $j$ added to the window, we check if it consumes any register defined by an active load already inside the window:
     ```cpp
     bool has_dep = has_intersection(inst_infos[j].io_regs.inputs, load_dep_regs);
     ```
-    If a register dependency is detected, the window expansion halts at that index (representing a data hazard stall).
+    In `--dependency=ooo` mode the scan continues past dependent loads. Assumed hits propagate existing dependencies without starting new miss dependencies. Only independent potential misses contribute to the window score.
 4.  **Loop Wrap-Around (`--mlp-window-loop`)**:
     If loop-mode is enabled, when the window reaches the end of the basic block, it wraps around to the beginning, carrying register dependency masks and seen-base registers into the next virtual iteration.
 

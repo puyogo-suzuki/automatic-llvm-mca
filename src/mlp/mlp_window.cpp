@@ -42,7 +42,7 @@ static void reset_reg(RegSet &mask, unsigned reg, const llvm::MCRegisterInfo &MR
 
 // How far the instruction window reaches.  Normally `width` uops (the model's
 // MicroOpBufferSize, or --window-width).  For a core with WindowResources
-// (Firestorm) the window instead ends at the first instruction that would exceed
+// (Firestorm and Icestorm) the window instead ends at the first instruction that would exceed
 // any one of the in-flight limits.
 struct WindowSpec {
     int width = 0;
@@ -56,29 +56,58 @@ struct WindowSpec {
 struct WindowBudget {
     const WindowSpec &spec;
     int uops = 0, rename = 0, loads = 0, stores = 0, branches = 0, insts = 0;
+    int integer = 0, vector = 0, flags = 0;
+    unsigned groups = 0;
+    int groupUops = 0, groupIssuing = 0;
 
     explicit WindowBudget(const WindowSpec &s) : spec(s) {}
 
-    // Would adding `I` overflow the window?
-    bool exceeds(const MLPInstInfo &I) const {
-        if (!spec.res) return uops + std::max(1, static_cast<int>(I.num_uops)) > spec.width;
-        const WindowResources &r = *spec.res;
-        auto over = [](int used, int add, unsigned limit) {
-            return limit != 0 && used + add > static_cast<int>(limit);   // 0 = unlimited
-        };
-        return over(rename, I.rename_entries, r.RenameEntries) ||
-               over(loads, I.load_slots, r.LoadSlots) ||
-               over(stores, I.store_slots, r.StoreSlots) ||
-               over(branches, I.branch_slots, r.BranchSlots) ||
-               insts + 1 > static_cast<int>(r.MaxInsts);
+    // Approximate Firestorm packing, also assumed for Icestorm. Memory
+    // starts a group and a conditional branch closes it. Charge one issuing
+    // slot per non-eliminated uop. Large instructions can span groups.
+    void packGroup(const MLPInstInfo &I, int remaining) {
+        if (I.is_load() || I.is_store()) groupUops = 0;
+        while (remaining > 0) {
+            if (!groupUops || groupUops == 7 || (!I.eliminated && groupIssuing == 4)) {
+                ++groups;
+                groupUops = groupIssuing = 0;
+            }
+            int take = std::min(remaining, 7 - groupUops);
+            if (!I.eliminated) {
+                take = std::min(take, 4 - groupIssuing);
+                groupIssuing += take;
+            }
+            groupUops += take;
+            remaining -= take;
+        }
+        if (I.ends_group) groupUops = 0;
     }
-    void add(const MLPInstInfo &I) {
-        uops += std::max(1, static_cast<int>(I.num_uops));
+
+    // Consume in program order until the first overflow. Always include
+    // the starting instruction, even if it alone exceeds a resource limit.
+    bool consume(const MLPInstInfo &I) {
+        ++insts;
+        int cost = std::max(1, static_cast<int>(I.num_uops));
+        if (!spec.res) {
+            uops += cost;
+            return insts == 1 || uops <= spec.width;
+        }
+        const WindowResources &r = *spec.res;
         rename += I.rename_entries;
         loads += I.load_slots;
         stores += I.store_slots;
         branches += I.branch_slots;
-        ++insts;
+        integer += I.integer_regs;
+        vector += I.vector_regs;
+        flags += I.flag_regs;
+        if (r.RetireGroups) packGroup(I, cost);
+
+        auto fits = [](unsigned used, unsigned limit) { return !limit || used <= limit; };
+        return insts == 1 || (fits(insts, r.MaxInsts) && fits(rename, r.RenameEntries) &&
+               fits(loads, r.LoadSlots) && fits(stores, r.StoreSlots) &&
+               fits(branches, r.BranchSlots) && fits(integer, r.IntegerRegisters) &&
+               fits(vector, r.VectorRegisters) && fits(flags, r.FlagRegisters) &&
+               fits(groups, r.RetireGroups));
     }
 };
 
@@ -88,8 +117,7 @@ int count_loads_no_dependency(const std::vector<MLPInstInfo> &inst_infos, int i,
     int step_limit = mlpWindowLoop ? win.maxSteps() : (n - i);
     for (int step = 0; step < step_limit; ++step) {
         int j = (i + step) % n;
-        if (budget.exceeds(inst_infos[j]) && step > 0) break;
-        budget.add(inst_infos[j]);
+        if (!budget.consume(inst_infos[j])) break;
         if (inst_infos[j].is_load()) ++count;
     }
     return count;
@@ -157,8 +185,7 @@ int count_loads_ooo(const std::vector<MLPInstInfo> &inst_infos, int i, int n,
         if (!mlpWindowLoop && (i + step) >= n) break;
         int j = (i + step) % n;
         // The instruction window is filled; stop (but always process at least one instruction).
-        if (budget.exceeds(inst_infos[j]) && step > 0) break;
-        budget.add(inst_infos[j]);
+        if (!budget.consume(inst_infos[j])) break;
 
         bool is_dep = has_intersection(inst_infos[j].io_regs.inputs, load_dep_regs);
         bool is_load = inst_infos[j].is_load() && inst_infos[j].mem_info.valid();
@@ -196,14 +223,11 @@ int count_loads_io(const std::vector<MLPInstInfo> &inst_infos, int i, int n,
     }
 
     WindowBudget budget(win);
-    budget.add(inst_infos[i]);
+    budget.consume(inst_infos[i]);
     int step_limit = mlpWindowLoop ? win.maxSteps() : (n - i);
     for (int step = 1; step < step_limit; ++step) {
         int j = (i + step) % n;
-        if (budget.exceeds(inst_infos[j])) {
-            break;
-        }
-        budget.add(inst_infos[j]);
+        if (!budget.consume(inst_infos[j])) break;
 
         if (inst_infos[j].is_call()) {
             for (unsigned ret_reg : return_regs) {
@@ -278,8 +302,7 @@ void assign_mlp_score(std::vector<float> &mlp_vals, const std::vector<MLPInstInf
     int step_limit = mlpWindowLoop ? win.maxSteps() : (n - i);
     for (int step = 0; step < step_limit; ++step) {
         int j = (i + step) % n;
-        if (budget.exceeds(inst_infos[j]) && step > 0) break;
-        budget.add(inst_infos[j]);
+        if (!budget.consume(inst_infos[j])) break;
         if (inst_infos[j].is_load()) mlp_vals[j] = std::max(mlp_vals[j], score);
     }
 }
@@ -373,7 +396,7 @@ float MLPAnalyzer::compute_mlp(llvm::ArrayRef<Instr> instrs, int width,
     }
 
     // An explicit --window-width always wins; otherwise a core with WindowResources
-    // (Firestorm) uses them.
+    // (Firestorm and Icestorm) uses them.
     WindowSpec win;
     win.width = width;
     if (opts::WindowWidth.getNumOccurrences() == 0 && windowRes_.enabled())

@@ -863,3 +863,87 @@ TEST(MLPTest, OOOLineReuseHitDoesNotStartMissDependency) {
     EXPECT_FLOAT_EQ(val, 4.0f / 3);
     EXPECT_FLOAT_EQ(ratio, 1.0f);
 }
+
+TEST(MLPTest, AppleRenameAndPhysicalDestinations) {
+    initLLVMAArch64();
+    for (auto cpu : {"firestorm", "icestorm"}) {
+        SCOPED_TRACE(cpu);
+        AArch64TestContext TC(cpu);
+        AArch64MLPAnalyzer analyzer;
+        analyzer.setWindowResources(getCpuTraits(cpu).MlpWindow);
+        auto instrs = parseAsm(TC,
+            "adds x0, x1, x2\ncmp w0, w1\nldp q0, q1, [x2], #32\n"
+            "mov x0, x1\nmov w0, w1\nmov x0, xzr\nmov v0.16b, v1.16b\n"
+            "orr x0, xzr, x1, lsl #1\nmov x1, #0\nadr x1, #0\n"
+            "add sp, sp, #16\nfmov d0, d1");
+        ASSERT_EQ(instrs.size(), 12u);
+        auto v = buildInstInfos(instrs, *TC.STI, *TC.MCII, *TC.MRI, &analyzer);
+        EXPECT_EQ(v[0].integer_regs, 1);
+        EXPECT_EQ(v[0].flag_regs, 1);
+        EXPECT_EQ(v[1].integer_regs, 0);
+        EXPECT_EQ(v[1].flag_regs, 1);
+        EXPECT_EQ(v[2].integer_regs, 1);
+        EXPECT_EQ(v[2].vector_regs, 2);
+        for (int j : {3, 6, 8}) {
+            EXPECT_TRUE(v[j].eliminated);
+            EXPECT_EQ(v[j].rename_entries, 1);
+            EXPECT_EQ(v[j].integer_regs + v[j].vector_regs, 0);
+        }
+        for (int j : {4, 5, 7, 10}) {
+            EXPECT_FALSE(v[j].eliminated);
+            EXPECT_EQ(v[j].integer_regs, 1);
+        }
+        EXPECT_EQ(v[9].eliminated, getCpuTraits(cpu).Model == CpuModel::Icestorm);
+        EXPECT_EQ(v[11].vector_regs, 1);
+    }
+}
+
+TEST(MLPTest, AppleRetireGroupBoundaries) {
+    initLLVMAArch64();
+    AArch64TestContext TC("firestorm");
+    AArch64MLPAnalyzer analyzer;
+    auto limits = getCpuTraits("firestorm").MlpWindow;
+    limits.RetireGroups = 2;
+    analyzer.setWindowResources(limits);
+    // The second load must start its own group. It fits only if all earlier
+    // instructions fit in one group. MaxContaining gives both loads that score.
+    auto score = [&](std::string body) {
+        auto instrs = parseAsm(TC, "ldr x0, [x1]\n" + body + "ldr x2, [x3]");
+        float ratio = 0;
+        return analyzer.compute_mlp(instrs, 100, DependencyKind::OOO,
+            MLPWindowAssignmentKind::MaxContaining, *TC.STI, *TC.MCII, *TC.MRI, ratio, false);
+    };
+    EXPECT_FLOAT_EQ(score("nop\nnop\nnop\nnop\nnop\nnop\n"), 2);
+    EXPECT_FLOAT_EQ(score("nop\nnop\nnop\nnop\nnop\nnop\nnop\n"), 1);
+    std::string three = "add x4, x4, #1\nadd x4, x4, #1\nadd x4, x4, #1\n";
+    EXPECT_FLOAT_EQ(score(three + "mov x5, x4\n"), 2);
+    EXPECT_FLOAT_EQ(score(three + "mov w5, w4\n"), 1);
+    EXPECT_FLOAT_EQ(score("str x4, [x5]\n"), 1);
+    EXPECT_FLOAT_EQ(score("cbnz x4, #4\n"), 2);
+    EXPECT_FLOAT_EQ(score("cbnz x4, #4\nnop\n"), 1);
+}
+
+TEST(MLPTest, AppleLoopWindowLimits) {
+    initLLVMAArch64();
+    for (auto cpu : {"firestorm", "icestorm"}) {
+        SCOPED_TRACE(cpu);
+        AArch64TestContext TC(cpu);
+        AArch64MLPAnalyzer analyzer;
+        analyzer.setWindowResources(getCpuTraits(cpu).MlpWindow);
+        auto score = [&](std::string op, int count = 8) {
+            std::string body = "ldr x0, [x1]\nadd x1, x1, #128\n";
+            for (int i = 0; i < count; ++i) body += op + "\n";
+            auto instrs = parseAsm(TC, body + "cbnz x28, #-" + std::to_string(4 * (count + 2)));
+            float ratio = 0;
+            return analyzer.compute_mlp(instrs, 100, DependencyKind::OOO,
+                MLPWindowAssignmentKind::Forward, *TC.STI, *TC.MCII, *TC.MRI, ratio, true);
+        };
+        bool fire = getCpuTraits(cpu).Model == CpuModel::Firestorm;
+        EXPECT_FLOAT_EQ(score("add x4, x4, #1"), fire ? 40 : 8);
+        EXPECT_FLOAT_EQ(score("cmp x4, x6"), fire ? 17 : 12);
+        EXPECT_FLOAT_EQ(score("fadd d4, d5, d6"), fire ? 55 : 11);
+        EXPECT_FLOAT_EQ(score("mov x4, x6"), fire ? 63 : 12);
+        // 19 uops per iteration occupy three groups, including the closing branch.
+        EXPECT_FLOAT_EQ(score("nop", 16), fire ? 110 : 20);
+    }
+}
